@@ -15,7 +15,7 @@
 #include <exception>
 #include <utility>
 #include <iomanip>
-
+// Проверка принадлежности точки области D
 static bool inside_D(double x, double y)
 {
     double distance_big_squared = x * x + y * y;
@@ -28,14 +28,49 @@ static bool inside_D(double x, double y)
 
     return inside_big_circle && outside_small_circles;
 }//判断是否在D内
-
+// Граничное условие
 double boundary_v0(double x, double y)
 {
     return std::sin(x + y);
 }//边界值
 
-//计算网格小矩形在区域内的面积比
+// Вычисление доли площади ячейки, принадлежащей области D计算网格单元属于区域D的面积比例
+// Для полностью внутренних и внешних ячеек результат определяется без дополнительных вычислений. Для граничных ячеек используется выборка 16 x 16.
 double area_fraction(double x,double y,double h1,double h2){
+    //网格单元的绝对坐标范围
+    const double ax = std::abs(x);
+    const double ay = std::abs(y);
+
+    const double xmin = std::max(0.0, ax-h1/2.0);
+    const double xmax = ax+h1/2.0;
+    const double ymin = std::max(0.0, ay-h2/2.0);
+    const double ymax = ay+h2/2.0;
+
+    //到大圆圆心距离平方的界限 
+    const double big_min = xmin*xmin + ymin*ymin;
+    const double big_max = xmax*xmax + ymax*ymax;
+
+    //到最近小圆的平方距离的界
+    const double dmin = std::max(0.0,
+                            std::max(2.0-ymax, ymin-2.0));
+    const double dmax = std::max(std::abs(ymin-2.0),
+                                std::abs(ymax-2.0));
+
+    const double small_min = xmin*xmin + dmin*dmin;
+    const double small_max = xmax*xmax + dmax*dmax;
+
+    //几何边界附近的保守容差
+    const double guard = 1e-12;
+
+    //Вся ячейка находится вне D整个单元格位于D之外
+    if (big_min > 4.0+guard || small_max < 1.0-guard)
+        return 0.0;
+
+    //Вся ячейка находится внутри D整个单元格位于 D 内部
+    if (big_max < 4.0-guard && small_min > 1.0+guard)
+        return 1.0;
+
+    //Сохраните исходную дискретизацию для граничных ячеек对边界单元保留原始采样
     int samples=16;
     int inside_count=0;
 
@@ -55,7 +90,7 @@ double area_fraction(double x,double y,double h1,double h2){
            
 }
 
-//算等式左边（一个内部点）
+//算等式左边（一个内部点）Вычисление значения разностного оператора в одном узле
 //const std::vector<double>&直接读取已有数组，不复制整个数组，也不允许函数修改它
 double apply_at(const std::vector<double>& w, const std::vector<double>& diagonal, int i, int j, int N, double h1, double h2){
     int k=i*(N+1)+j;
@@ -66,7 +101,7 @@ double apply_at(const std::vector<double>& w, const std::vector<double>& diagona
     return diagonal[k]*w[k] - horizontal-vertical;
 }
 
-//检查一种分块方案。
+//检查分块方案是否满足子区域的尺寸比例限制
 bool blocks_fit_grid(int M, int N, int x_blocks, int y_blocks)
 {
     if (x_blocks >= M || y_blocks >= N) {
@@ -78,13 +113,13 @@ bool blocks_fit_grid(int M, int N, int x_blocks, int y_blocks)
     const long long min_y_nodes = 1LL + N / y_blocks;
     const long long max_y_nodes = min_y_nodes + (N % y_blocks != 0);
 
-    return max_x_nodes <= 2 * min_y_nodes && max_y_nodes <= 2 * min_x_nodes;
+    return max_x_nodes <= 2 * min_y_nodes && max_y_nodes <= 2 * min_x_nodes;//Проверка допустимости разбиения расчётной сетки
 }
 
-//选择一种分块方案。
+//选择一种分块方案。选择合适的二维MPI进程网格
 bool choose_process_grid(int M, int N, int num_procs, int dims[2])
 {
-    MPI_Dims_create(num_procs, 2, dims);
+    MPI_Dims_create(num_procs, 2, dims);//Выбор двумерной решётки MPI-процессов
     if (M < N && dims[0] > dims[1]) {
         std::swap(dims[0], dims[1]);
     }
@@ -116,12 +151,11 @@ int block_begin(int inner_points, int num_blocks, int block_id)
     int base = inner_points / num_blocks;
     int extra = inner_points % num_blocks;
 
-    return 1 + block_id * base + std::min(block_id, extra);
+    return 1 + block_id * base + std::min(block_id, extra);//Глобальный индекс первого внутреннего узла блока
 }
 
-// MPI+CUDA: all PCG vectors stay on the GPU. Only halo buffers and
-// reduced scalars cross PCIe during the solve. No cuBLAS/cuSPARSE or
-// shared-memory reductions; warp shuffle supports compute capability 3.5.
+//Проверка ошибок CUDA и завершение MPI-программы при ошибке
+//检查CUDA错误，并在出错时终止MPI程序
 static void cuda_check(cudaError_t err, const char* where) {
     if (err != cudaSuccess) {
         std::fprintf(stderr, "CUDA error at %s: %s\n", where, cudaGetErrorString(err));
@@ -129,10 +163,11 @@ static void cuda_check(cudaError_t err, const char* where) {
     }
 }
 
-static const int THREADS = 256;
-static const int MAX_REDUCTION_BLOCKS = 256;
+static const int THREADS = 256;//Число нитей в блоке
+static const int MAX_REDUCTION_BLOCKS = 256;//Максимальное число блоков редукции
 
-// CUDA 10.2 / sm_35: shuffle the two 32-bit halves of a double.
+//Редукция внутри варпа с помощью shuffle
+//利用shuffle进行warp内部归约
 __device__ double warp_sum(double x) {
     for (int d = 16; d > 0; d >>= 1) {
         int lo = __shfl_down(__double2loint(x), d);
@@ -146,7 +181,7 @@ __device__ int grid_index(int t, int nj, int stride) {
     return (t / nj + 1) * stride + t % nj + 1;
 }
 
-// mode 0: all points; 1: strictly interior; 2: boundary strip.
+//在GPU上并行计算差分算子
 __global__ void stencil_kernel(const double* field, const double* diag,
                               double* result, int ni, int nj, int stride,
                               double inv_h1sq, double inv_h2sq, int mode) {
@@ -169,13 +204,19 @@ __global__ void stencil_kernel(const double* field, const double* diag,
               - (field[k-1] + field[k+1]) * inv_h2sq;
 }
 
-// Pack first/last rows and first/last columns into contiguous buffers.
-// Neighbours along i have the same nj; neighbours along j have the same ni.
+//将边界值打包到连续的缓冲区中
 __global__ void pack_halo(const double* a, double* b, int ni, int nj, int s) {
     int t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t < nj) { b[t] = a[s + t + 1]; b[nj+t] = a[ni*s+t+1]; }
-    if (t < ni) { b[2*nj+t] = a[(t+1)*s+1]; b[2*nj+ni+t] = a[(t+1)*s+nj]; }
+    if (t < nj) { 
+        b[t] = a[s + t + 1]; 
+        b[nj+t] = a[ni*s+t+1]; 
+    }
+    if (t < ni) { 
+        b[2*nj+t] = a[(t+1)*s+1]; 
+        b[2*nj+ni+t] = a[(t+1)*s+nj]; 
+    }
 }
+//Запись полученных данных в фиктивные слои将接收到的数据写入幽灵层
 __global__ void unpack_halo(double* a, const double* b, int ni, int nj, int s,
                            bool up, bool down, bool left, bool right) {
     int t = blockIdx.x * blockDim.x + threadIdx.x;
@@ -188,7 +229,7 @@ __global__ void unpack_halo(double* a, const double* b, int ni, int nj, int s,
         if (right) a[(t+1)*s+nj+1] = b[2*nj+ni+t];
     }
 }
-
+//初始化残差、预条件残差及搜索方向
 __global__ void init_pcg(const double* g, const double* Aw, const double* diag,
                          double* r, double* z, double* p, int n, int nj, int s) {
     int t = blockIdx.x * blockDim.x + threadIdx.x;
@@ -199,7 +240,7 @@ __global__ void init_pcg(const double* g, const double* Aw, const double* diag,
     p[k] = z[k];
 }
 
-// Fused update of w, r and the preconditioned residual z.
+//联合更新数值解w、残差r及预条件残差z
 __global__ void update_wrz(double* w, double* r, double* z, const double* p,
                           const double* Ap, const double* diag, double alpha,
                           int n, int nj, int s) {
@@ -210,6 +251,7 @@ __global__ void update_wrz(double* w, double* r, double* z, const double* p,
     r[k] -= alpha * Ap[k];
     z[k] = r[k] / diag[k];
 }
+//Обновление направления поиска更新搜索方向
 __global__ void update_p(double* p, const double* z, double beta,
                          int n, int nj, int s) {
     int t = blockIdx.x * blockDim.x + threadIdx.x;
@@ -218,8 +260,8 @@ __global__ void update_p(double* p, const double* z, double beta,
     p[k] = z[k] + beta * p[k];
 }
 
-// First reduction: each warp writes one partial sum to GLOBAL memory.
-// If pair=true, simultaneously compute (a,b) and (b,b).
+//Первый этап редукции: вычисление частичных сумм
+//归约的第一阶段：计算部分和
 __global__ void dot_partial(const double* a, const double* b, double* partial,
                             int n, int nj, int stride, int nwarps, bool pair) {
     double x = 0.0, y = 0.0;
@@ -238,22 +280,29 @@ __global__ void dot_partial(const double* a, const double* b, double* partial,
         if (pair) partial[nwarps+warp] = y;
     }
 }
-// Second reduction: a single warp per result, again with no shared memory.
+//归约的第二阶段，不使用共享内存对部分结果进行求和
+//Второй этап редукции: суммирование частичных результатов без использования разделяемой памяти
 __global__ void dot_finish(const double* partial, double* result, int nwarps) {
     int lane = threadIdx.x;
     const double* a = partial + blockIdx.x*nwarps;
     double x = 0.0;
-    for (int i = lane; i < nwarps; i += 32) x += a[i];
+    for (int i = lane; i < nwarps; i += 32) 
+        x += a[i];
+
     x = warp_sum(x);
-    if (lane == 0) result[blockIdx.x] = x;
+    
+    if (lane == 0) 
+        result[blockIdx.x] = x;
 }
 
+//累计计算、通信及数据传输的耗时
 struct SolveTimes {
     double stencil, pcg_init, dot, wrz, direction, pack, h2d, d2h, mpi_halo, mpi_reduce;
     SolveTimes(): stencil(0), pcg_init(0), dot(0), wrz(0), direction(0), pack(0),
                   h2d(0), d2h(0), mpi_halo(0), mpi_reduce(0) {}
 };
-
+//管理GPU内存、计算及MPI通信
+//Управление памятью GPU, вычислениями и MPI-обменами
 struct GpuSolver {
     int ni, nj, stride, n, blocks, reduction_blocks, nwarps, halo_count;
     int nbr[4], count[4], offset[4];
@@ -270,17 +319,28 @@ struct GpuSolver {
         blocks((n-1)/THREADS+1), reduction_blocks(std::min(blocks, MAX_REDUCTION_BLOCKS)),
         nwarps(reduction_blocks*(THREADS/32)), halo_count(2*ni+2*nj), comm(c),
         inv_h1sq(1.0/(h1*h1)), inv_h2sq(1.0/(h2*h2)), cell(h1*h2),
+        
         bytes(static_cast<size_t>(ni+2)*stride*sizeof(double)),
+        
         w(nullptr), g(nullptr), diag(nullptr), r(nullptr), z(nullptr), p(nullptr), Ap(nullptr),
         d_send(nullptr), d_recv(nullptr), h_send(nullptr), h_recv(nullptr), partial(nullptr), scalar(nullptr) {
-        for (int i=0;i<4;++i) nbr[i]=neighbours[i];
+        for (int i=0;i<4;++i) 
+            nbr[i]=neighbours[i];
         count[0]=count[1]=nj; count[2]=count[3]=ni;
         offset[0]=0; offset[1]=nj; offset[2]=2*nj; offset[3]=2*nj+ni;
-        alloc(w, bytes); alloc(g, bytes); alloc(diag, bytes); alloc(r, bytes);
-        alloc(z, bytes); alloc(p, bytes); alloc(Ap, bytes);
+        
+        alloc(w, bytes); 
+        alloc(g, bytes); 
+        alloc(diag, bytes); 
+        alloc(r, bytes);
+        alloc(z, bytes); 
+        alloc(p, bytes); 
+        alloc(Ap, bytes);
         alloc(partial, 2*static_cast<size_t>(nwarps)*sizeof(double));
         alloc(scalar, 2*sizeof(double));
         cuda_check(cudaMemset(p, 0, bytes), "zero search direction including physical boundary");
+        
+        //用于边界数据交换的CPU页锁定内存
         if (has_neighbours()) {
             size_t hb = size_t(halo_count)*sizeof(double);
             alloc(d_send,hb); alloc(d_recv,hb);
@@ -293,25 +353,34 @@ struct GpuSolver {
         cuda_check(cudaDeviceSynchronize(), "initialization synchronize");
     }
     static void alloc(double*& a, size_t b) { cuda_check(cudaMalloc((void**)&a,b), "device allocation"); }
+    
     bool has_neighbours() const {
         return nbr[0]!=MPI_PROC_NULL || nbr[1]!=MPI_PROC_NULL || nbr[2]!=MPI_PROC_NULL || nbr[3]!=MPI_PROC_NULL;
     }
-    void start_kernel() { cuda_check(cudaEventRecord(ev_start,0), "start kernel timer"); }
+
+    void start_kernel() { cuda_check(cudaEventRecord(ev_start,0), "start kernel timer"); }//记录开始事件
     void record_end() {
         cuda_check(cudaGetLastError(), "kernel launch");
-        cuda_check(cudaEventRecord(ev_end,0), "end kernel timer");
+        cuda_check(cudaEventRecord(ev_end,0), "end kernel timer");//记录结束事件
     }
+
     void collect_kernel(double& sum) {
         cuda_check(cudaEventSynchronize(ev_end), "kernel synchronize");
         float ms=0; cuda_check(cudaEventElapsedTime(&ms,ev_start,ev_end), "kernel elapsed time");
         sum += ms*0.001;
     }
     void end_kernel(double& sum) { record_end(); collect_kernel(sum); }
+    
+    //在CPU和GPU之间传输数据并进行时间测量。
     void copy_to_device(double* d, const double* h, size_t b, double& timer) {
-        double t=MPI_Wtime(); cuda_check(cudaMemcpy(d,h,b,cudaMemcpyHostToDevice), "copy H2D"); timer+=MPI_Wtime()-t;
+        double t=MPI_Wtime(); 
+        cuda_check(cudaMemcpy(d,h,b,cudaMemcpyHostToDevice), "copy H2D"); 
+        timer+=MPI_Wtime()-t;
     }
     void copy_to_host(double* h, const double* d, size_t b, double& timer) {
-        double t=MPI_Wtime(); cuda_check(cudaMemcpy(h,d,b,cudaMemcpyDeviceToHost), "copy D2H"); timer+=MPI_Wtime()-t;
+        double t=MPI_Wtime(); 
+        cuda_check(cudaMemcpy(h,d,b,cudaMemcpyDeviceToHost), "copy D2H"); 
+        timer+=MPI_Wtime()-t;
     }
     void upload(const double* hw, const double* hg, const double* hd, double& timer) {
         copy_to_device(w,hw,bytes,timer); copy_to_device(g,hg,bytes,timer); copy_to_device(diag,hd,bytes,timer);
@@ -322,34 +391,52 @@ struct GpuSolver {
         if (mode==2 && ni>1 && nj>1) points=2*nj+2*(ni-2);
         if (points>0) stencil_kernel<<<(points-1)/THREADS+1,THREADS>>>(a,diag,Ap,ni,nj,stride,inv_h1sq,inv_h2sq,mode);
     }
+    
+    //执行差分算子计算及边界交换
     void apply(double* a, bool compute=true) {
         if (!has_neighbours()) {
-            if (compute) { start_kernel(); launch_stencil(a,0); end_kernel(times.stencil); }
+            if (compute) { 
+                start_kernel(); 
+                launch_stencil(a,0); 
+                end_kernel(times.stencil); }
             return;
         }
         const int hb=(std::max(ni,nj)-1)/THREADS+1;
         const size_t hbytes=size_t(halo_count)*sizeof(double);
-        start_kernel(); pack_halo<<<hb,THREADS>>>(a,d_send,ni,nj,stride); end_kernel(times.pack);
+        start_kernel(); 
+        pack_halo<<<hb,THREADS>>>(a,d_send,ni,nj,stride); 
+        end_kernel(times.pack);
         copy_to_host(h_send,d_send,hbytes,times.d2h);
         MPI_Request req[8];
-        // Directions 0/1 and 2/3 are opposite: sender tags identify the send direction.
+        
         double t=MPI_Wtime();
         for (int k=0;k<4;++k) MPI_Irecv(h_recv+offset[k],count[k],MPI_DOUBLE,nbr[k],k^1,comm,&req[k]);
         for (int k=0;k<4;++k) MPI_Isend(h_send+offset[k],count[k],MPI_DOUBLE,nbr[k],k,comm,&req[4+k]);
         times.mpi_halo += MPI_Wtime()-t;
-        // While MPI exchanges boundary values, GPU evaluates strictly interior points.
-        if (compute) { start_kernel(); launch_stencil(a,1); record_end(); }
-        t=MPI_Wtime(); MPI_Waitall(8,req,MPI_STATUSES_IGNORE); times.mpi_halo+=MPI_Wtime()-t;
+        //在MPI交换边界值的同时，GPU对严格位于内部的点进行计算
+        if (compute) { 
+            start_kernel(); 
+            launch_stencil(a,1); 
+            record_end(); }
+        t=MPI_Wtime(); 
+        
+        MPI_Waitall(8,req,MPI_STATUSES_IGNORE); times.mpi_halo+=MPI_Wtime()-t;
+        
         if (compute) collect_kernel(times.stencil);
+        
         copy_to_device(d_recv,h_recv,hbytes,times.h2d);
         start_kernel();
         unpack_halo<<<hb,THREADS>>>(a,d_recv,ni,nj,stride,nbr[0]!=MPI_PROC_NULL,nbr[1]!=MPI_PROC_NULL,nbr[2]!=MPI_PROC_NULL,nbr[3]!=MPI_PROC_NULL);
         end_kernel(times.pack);
         if (compute) { start_kernel(); launch_stencil(a,2); end_kernel(times.stencil); }
     }
+    //调用PCG初始化核函数
     void init() {
-        start_kernel(); init_pcg<<<blocks,THREADS>>>(g,Ap,diag,r,z,p,n,nj,stride); end_kernel(times.pcg_init);
+        start_kernel(); 
+        init_pcg<<<blocks,THREADS>>>(g,Ap,diag,r,z,p,n,nj,stride); 
+        end_kernel(times.pcg_init);
     }
+    //Локальная редукция на GPU и глобальная редукция MPIGPU归约和MPI全局归约
     void dots(const double* a, const double* b, bool pair, double out[2]) {
         start_kernel();
         dot_partial<<<reduction_blocks,THREADS>>>(a,b,partial,n,nj,stride,nwarps,pair);
@@ -357,17 +444,21 @@ struct GpuSolver {
         end_kernel(times.dot);
         double local[2]={0,0};
         copy_to_host(local,scalar,(pair?2:1)*sizeof(double),times.d2h);
-        local[0]*=cell; local[1]*=cell;
+        local[0]*=cell; 
+        local[1]*=cell;
         double t=MPI_Wtime();
         MPI_Allreduce(local,out,pair?2:1,MPI_DOUBLE,MPI_SUM,comm);
         times.mpi_reduce+=MPI_Wtime()-t;
     }
+    //调用w r z联合更新核函数
     void step(double alpha) {
         start_kernel(); update_wrz<<<blocks,THREADS>>>(w,r,z,p,Ap,diag,alpha,n,nj,stride); end_kernel(times.wrz);
     }
+    //调用搜索方向更新核函数
     void direction(double beta) {
         start_kernel(); update_p<<<blocks,THREADS>>>(p,z,beta,n,nj,stride); end_kernel(times.direction);
     }
+    //释放GPU显存、CPU页锁定内存及CUDA事件
     void release() {
         cuda_check(cudaEventDestroy(ev_start),"destroy start event"); cuda_check(cudaEventDestroy(ev_end),"destroy end event");
         double* arrays[]={w,g,diag,r,z,p,Ap,partial,scalar,d_send,d_recv};
@@ -386,28 +477,32 @@ int main(int argc, char* argv[])
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &num_procs);
 
-    // Determine the rank on this node using MPI, not launcher-specific variables.
+    //MPI初始化，然后确定当前进程在所在计算节点上的局部编号
     MPI_Comm local_comm;
     MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, rank, MPI_INFO_NULL, &local_comm);
     int local_rank = 0;
     MPI_Comm_rank(local_comm, &local_rank);
+    //然后获取GPU数量并选择GPU
     int device_count = 0;
     cuda_check(cudaGetDeviceCount(&device_count), "get device count");
     if (device_count < 1) MPI_Abort(MPI_COMM_WORLD, 11);
     int selected_device = local_rank % device_count;
     cuda_check(cudaSetDevice(selected_device), "set device");
+    //检查每个MPI进程是否使用独立的GPU
     char pci_id[32] = {0};
     cuda_check(cudaDeviceGetPCIBusId(pci_id,sizeof(pci_id),selected_device), "get GPU PCI ID");
     int local_size=0;
     MPI_Comm_size(local_comm,&local_size);
     std::vector<char> all_pci(static_cast<size_t>(local_size)*sizeof(pci_id),0);
     MPI_Allgather(pci_id,sizeof(pci_id),MPI_CHAR,all_pci.data(),sizeof(pci_id),MPI_CHAR,local_comm);
+    
     for (int k=0;k<local_size;++k) {
         if (k!=local_rank && std::string(pci_id)==std::string(all_pci.data()+k*sizeof(pci_id))) {
             std::cerr << "Two ranks on the same node selected the same GPU. Request one GPU per rank.\n";
             MPI_Abort(MPI_COMM_WORLD,12);
         }
     }
+    
     char node[MPI_MAX_PROCESSOR_NAME];
     int node_len=0;
     MPI_Get_processor_name(node,&node_len);
@@ -416,41 +511,51 @@ int main(int argc, char* argv[])
               << ", PCI " << pci_id << std::endl;
     MPI_Comm_free(&local_comm);
 
-    //MPI_Dims_create(num_procs, 2, dims);
 
     int mpi_M = 80;
     int mpi_N = 80;
+    //求解输出参数及迭代次数限制
     bool save_solution = true;
-    if (argc == 4 && std::string(argv[3]) == "--no-output") save_solution = false;
-    bool valid_args = (argc == 1 || argc == 3 || (argc == 4 && !save_solution));
-
-    //读取命令行里的MN
-    if (argc == 3 || (argc == 4 && !save_solution)) {
+    int iteration_limit = 0;
+    bool valid_args = (argc == 1 || argc >= 3);
+    if (argc >= 3) {
         try {
             std::size_t m_end = 0, n_end = 0;
             mpi_M = std::stoi(argv[1], &m_end);
             mpi_N = std::stoi(argv[2], &n_end);
             valid_args = argv[1][m_end] == '\0' && argv[2][n_end] == '\0';
+            for (int k = 3; k < argc && valid_args; ++k) {
+                std::string arg = argv[k];
+                if (arg == "--no-output") {
+                    save_solution = false;
+                } else if (arg == "--max-iter" && k + 1 < argc && iteration_limit == 0) {
+                    std::size_t end = 0;
+                    iteration_limit = std::stoi(argv[++k], &end);
+                    valid_args = argv[k][end] == '\0' && iteration_limit > 0;
+                    save_solution = false;
+                } else {
+                    valid_args = false;
+                }
+            }
         } catch (const std::exception&) {
             valid_args = false;
         }
     }
 
-    /*if (mpi_M < mpi_N && dims[0] > dims[1]) {
-        std::swap(dims[0], dims[1]);
-    }*/
+    
 
     //检查输入是否合法、数组下标是否超出int范围  
     if (!valid_args || mpi_M < 2 || mpi_N < 2 ||(mpi_M + 1LL) * (mpi_N + 1LL) > INT_MAX) {
         if (rank == 0) {
-            std::cerr << "Usage: " << argv[0] << " [M N [--no-output]]\n" << "Required: M and N >= 2, (M+1)*(N+1) <= INT_MAX\n";
+            std::cerr << "Usage: " << argv[0] << " [M N [--no-output] [--max-iter K]]\n" << "Required: M and N >= 2, (M+1)*(N+1) <= INT_MAX\n";
         }
 
         MPI_Finalize();
         return 1;
     }
 
-    int dims[2] = {0, 0};//确定进程排列
+    int dims[2] = {0, 0};
+    //确定进程排列
     if (!choose_process_grid(mpi_M, mpi_N, num_procs, dims)) {
         if (rank == 0) {
             std::cerr << "No balanced rectangular process grid for "<< mpi_M << " x " << mpi_N << " with " << num_procs
@@ -462,11 +567,11 @@ int main(int argc, char* argv[])
     }
 
     //算当前进程的块坐标
-    //创建二维笛卡尔虚拟拓扑
+    
     MPI_Comm cart_comm;
     int periods[2] = {0, 0};
     int coords[2];
-
+    //创建二维笛卡尔虚拟拓扑
     MPI_Cart_create(MPI_COMM_WORLD, 2, dims, periods, 0, &cart_comm);
 
     MPI_Comm_rank(cart_comm, &rank);
@@ -487,7 +592,7 @@ int main(int argc, char* argv[])
     //const int inner_i = 80 - 1;  
     //const int inner_j = 80 - 1;  
 
-    //算当前块负责的范围
+    //确定当前进程负责的网格范围
     int i_begin = block_begin(inner_i, dims[0], block_i);
     int i_end   = block_begin(inner_i, dims[0], block_i + 1);
     int j_begin = block_begin(inner_j, dims[1], block_j);
@@ -501,15 +606,14 @@ int main(int argc, char* argv[])
 
     std::vector<double> local_w(local_rows * local_stride, 0.0);
 
-    //利用虚拟拓扑寻找相邻进程
+    //
     int prev_i, next_i;
     int prev_j, next_j;
-
+    //查找相邻进程
     MPI_Cart_shift(cart_comm, 0, 1, &prev_i, &next_i);
     MPI_Cart_shift(cart_comm, 1, 1, &prev_j, &next_j);
 
-    //const int mpi_M = inner_i + 1;
-    //const int mpi_N = inner_j + 1;
+    
     const double mpi_A1 = -2.5, mpi_B1 = 2.5;
     const double mpi_A2 = -2.5, mpi_B2 = 2.5;
     const double mpi_h1 = (mpi_B1 - mpi_A1) / mpi_M;
@@ -541,7 +645,7 @@ int main(int argc, char* argv[])
     std::vector<double> local_diagonal(local_w.size(), 0.0);
     std::vector<double> local_r(local_w.size(), 0.0);
 
-    // 用串行版的公式初始化本块内部点的 g 和对角系数
+    // 用串行版的公式初始化本块内部点的g和对角系数
     for (int li = 1; li <= local_ni; ++li) {
         const int i = i_begin + li - 1;
         const double x = mpi_A1 + i * mpi_h1;
@@ -559,66 +663,100 @@ int main(int argc, char* argv[])
     }
 
     const int neighbours[4]={prev_i,next_i,prev_j,next_j};
+    size_t free_before = 0, total_before = 0;
+    
+    cuda_check(cudaMemGetInfo(&free_before, &total_before), "GPU memory before allocation");
+    
     GpuSolver gpu(local_ni,local_nj,local_stride,neighbours,cart_comm,mpi_h1,mpi_h2);
     double init_h2d=0.0;
+    //将初始近似值和系数传输至GPU
     gpu.upload(local_w.data(),local_g.data(),local_diagonal.data(),init_h2d);
+    
+    size_t free_after = 0, total_after = 0;
+    cuda_check(cudaMemGetInfo(&free_after, &total_after), "GPU memory after allocation");
+    
+    const double MiB = 1048576.0;
+    const double used = double(total_after - free_after);
+    std::printf("Rank %d GPU memory: %.1f / %.1f MiB (%.2f%% used); allocation delta: %.1f MiB\n",
+                rank, used/MiB, total_after/MiB, 100.0*used/total_after,
+                (double(free_before) - double(free_after))/MiB);
+    std::fflush(stdout);
     MPI_Barrier(MPI_COMM_WORLD);
     const double mpi_solve_start = MPI_Wtime();
     const double init_time=mpi_solve_start-program_start;
 
-    // Initial residual, diagonal preconditioner, and search direction on GPU.
+    //在GPU上计算初始残差、预处理残差以及搜索方向。
     gpu.apply(gpu.w);
     gpu.init();
+    
     double scalars[2]={0,0};
     gpu.dots(gpu.z,gpu.r,false,scalars);
+    
     double mpi_numerator=scalars[0];
 
+
     const double mpi_delta = 1e-8;
-    const int mpi_max_iterations = inner_i * inner_j;
+    const int mpi_max_iterations = iteration_limit > 0
+        ? std::min(inner_i * inner_j, iteration_limit) : inner_i * inner_j;
     bool mpi_converged = (mpi_numerator == 0.0);
     int mpi_iterations_done = 0;
     double mpi_final_step_norm = 0.0;
     const char* mpi_error = nullptr;
 
+    //PCG 方法的主要迭代循环。
     for (int iteration=1; iteration<=mpi_max_iterations && !mpi_converged; ++iteration) {
         gpu.apply(gpu.p);
-        // Combine (Ap,p) and (p,p) into one GPU reduction and one MPI_Allreduce.
+        //
         gpu.dots(gpu.Ap,gpu.p,true,scalars);
         const double denominator=scalars[0];
         const double p_squared=scalars[1];
         if (!std::isfinite(mpi_numerator) || mpi_numerator<=0.0 ||
             !std::isfinite(denominator) || denominator<=0.0 || p_squared<0.0) {
-            mpi_error="invalid inner product"; break;
+            mpi_error="invalid inner product"; 
+            break;
         }
         const double alpha=mpi_numerator/denominator;
         const double step_norm=std::abs(alpha)*std::sqrt(p_squared);
-        if (!std::isfinite(step_norm)) { mpi_error="invalid step norm"; break; }
+        if (!std::isfinite(step_norm)) { 
+            mpi_error="invalid step norm"; 
+            break; 
+        }
+        //联合更新三个向量
         gpu.step(alpha);
         mpi_iterations_done=iteration;
         mpi_final_step_norm=step_norm;
-        if (step_norm<mpi_delta) { mpi_converged=true; break; }
+        if (step_norm<mpi_delta) { 
+            mpi_converged=true; 
+            break; 
+        }
         gpu.dots(gpu.z,gpu.r,false,scalars);
         const double new_numerator=scalars[0];
-        if (new_numerator==0.0) { mpi_converged=true; break; }
-        if (!std::isfinite(new_numerator) || new_numerator<0.0) {
-            mpi_error="invalid residual inner product"; break;
+        if (new_numerator==0.0) { 
+            mpi_converged=true; 
+            break; 
         }
+        if (!std::isfinite(new_numerator) || new_numerator<0.0) {
+            mpi_error="invalid residual inner product"; 
+            break;
+        }
+        //更新搜索方向
         gpu.direction(new_numerator/mpi_numerator);
         mpi_numerator=new_numerator;
     }
 
-    // Snapshot solve-only timings (before verification/solution output).
+    //保存求解时间及分项计时结果
     const double solve_end=MPI_Wtime();
     const double mpi_local_solve_time=solve_end-mpi_solve_start;
     const SolveTimes st=gpu.times;
+
     double mpi_solve_time=0;
     MPI_Reduce(&mpi_local_solve_time,&mpi_solve_time,1,MPI_DOUBLE,MPI_MAX,0,MPI_COMM_WORLD);
 
-    // Independent CPU evaluation of the final true residual. Refresh w halos
-    // first, then download w and recursive residual r just once.
+    
     double global_residual_checks[2]={0.0,0.0};
     double final_d2h=0.0;
     if (mpi_error==nullptr) {
+        //更新最终数值解的幽灵层
         gpu.apply(gpu.w,false);
         gpu.copy_to_host(local_w.data(),gpu.w,gpu.bytes,final_d2h);
         gpu.copy_to_host(local_r.data(),gpu.r,gpu.bytes,final_d2h);
@@ -636,7 +774,10 @@ int main(int argc, char* argv[])
             }
         }
         MPI_Allreduce(local_residual_checks,global_residual_checks,2,MPI_DOUBLE,MPI_MAX,cart_comm);
-        if (!std::isfinite(global_residual_checks[0])) { mpi_error="non-finite final residual"; mpi_converged=false; }
+        if (!std::isfinite(global_residual_checks[0])) { 
+            mpi_error="non-finite final residual"; 
+            mpi_converged=false; 
+        }
     }
     const double verify_time=MPI_Wtime()-solve_end;
     const double final_h2d=gpu.times.h2d-st.h2d;
@@ -647,6 +788,12 @@ int main(int argc, char* argv[])
         if (mpi_error != nullptr) {
             std::cerr << "Error: " << mpi_error << '\n';
         } else {
+            if (iteration_limit > 0) {
+                std::cout << "Run mode: capped benchmark\n"
+                          << "Requested iteration limit: " << iteration_limit << '\n'
+                          << "Stop reason: "
+                          << (mpi_converged ? "convergence" : "iteration limit") << '\n';
+            }
             std::cout << "Solve time (s): " << mpi_solve_time << '\n';
             std::cout << "Converged: " << (mpi_converged ? "yes" : "no") << '\n'
                       << "Iterations: " << mpi_iterations_done << '\n'
@@ -725,6 +872,7 @@ int main(int argc, char* argv[])
     const double cleanup_time=MPI_Wtime()-cleanup_start;
     const double final_time=MPI_Wtime()-solve_end;
     const double total_time=MPI_Wtime()-program_start;
+    //收集所有MPI进程中的最大时间值
     const double metrics[]={init_time,init_h2d,st.stencil,st.pcg_init,st.dot,st.wrz,st.direction,
         st.pack,st.h2d,st.d2h,st.mpi_halo,st.mpi_reduce,verify_time,output_time,
         cleanup_time,final_time,final_h2d,final_d2h,total_time};
@@ -753,7 +901,9 @@ int main(int argc, char* argv[])
         return 1;
     }
 
-    return mpi_converged ? 0 : 2;
+    const bool benchmark_completed =
+        iteration_limit > 0 && mpi_iterations_done == iteration_limit;
+    return (mpi_converged || benchmark_completed) ? 0 : 2;
 
  
     
